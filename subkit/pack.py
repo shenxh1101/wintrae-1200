@@ -8,6 +8,7 @@ from typing import Dict, List, Optional
 import click
 
 from .models import SubtitleFile
+from .naming import parse_episode
 from .scan import filter_range, scan_directory
 
 
@@ -21,6 +22,7 @@ def pack_files(
     processed_dirs: Optional[Dict[str, Path]] = None,
     manifest_path: Optional[Path] = None,
     report_path: Optional[Path] = None,
+    by_episode: bool = False,
 ) -> List[Dict[str, any]]:
     output_dir.mkdir(parents=True, exist_ok=True)
     groups: Dict[str, List[SubtitleFile]] = {}
@@ -51,9 +53,9 @@ def pack_files(
         with zipfile.ZipFile(str(archive_path), "w", zipfile.ZIP_DEFLATED) as zf:
             if source in ("original", "both"):
                 for sf in group:
-                    arc = _arc_name(sf.path, base_dir, seen)
-                    zf.write(str(sf.path), f"original/{arc}")
-                    file_list.append(f"original/{arc}")
+                    arc = _arc_name(sf.path, base_dir, seen, prefix="original", by_episode=by_episode, episode=sf.episode)
+                    zf.write(str(sf.path), arc)
+                    file_list.append(arc)
 
             if source in ("processed", "both") and processed_dirs:
                 for dir_label, dir_path in processed_dirs.items():
@@ -69,14 +71,10 @@ def pack_files(
                             arc = rel.as_posix()
                         except ValueError:
                             arc = p.name
-                        if arc in seen:
-                            suffix = 1
-                            while f"{arc}_{suffix}" in seen:
-                                suffix += 1
-                            arc = f"{p.stem}_{suffix}{p.suffix}"
-                        seen.add(arc)
-                        zf.write(str(p), f"processed/{dir_label}/{arc}")
-                        file_list.append(f"processed/{dir_label}/{arc}")
+                        ep = parse_episode(p.stem) if by_episode else None
+                        arc = _arc_from_str(arc, p.stem, p.suffix, seen, prefix=f"processed/{dir_label}", by_episode=by_episode, episode=ep)
+                        zf.write(str(p), arc)
+                        file_list.append(arc)
 
             if manifest_path and manifest_path.is_file():
                 zf.write(str(manifest_path), "manifest.json")
@@ -92,22 +90,47 @@ def pack_files(
     return results
 
 
-def _arc_name(file_path: Path, base_dir: Path, seen: set[str]) -> str:
+def _arc_name(file_path: Path, base_dir: Path, seen: set[str], prefix: str = "", by_episode: bool = False, episode: Optional[int] = None) -> str:
     try:
         rel = file_path.resolve().relative_to(base_dir)
-        arc = rel.as_posix()
+        arc_body = rel.as_posix()
     except ValueError:
-        arc = file_path.name
-    if arc in seen:
-        suffix = 1
+        arc_body = file_path.name
+    return _finalize_arc(arc_body, file_path.stem, file_path.suffix, seen, prefix=prefix, by_episode=by_episode, episode=episode)
+
+
+def _arc_from_str(arc_body: str, stem: str, suffix: str, seen: set[str], prefix: str = "", by_episode: bool = False, episode: Optional[int] = None) -> str:
+    return _finalize_arc(arc_body, stem, suffix, seen, prefix=prefix, by_episode=by_episode, episode=episode)
+
+
+def _finalize_arc(arc_body: str, stem: str, suffix: str, seen: set[str], prefix: str = "", by_episode: bool = False, episode: Optional[int] = None) -> str:
+    parts = []
+    if prefix:
+        parts.append(prefix)
+    if by_episode:
+        ep_dir = f"E{episode:02d}" if episode is not None else "other"
+        parts.append(ep_dir)
+    parts.append(arc_body)
+    full = "/".join(parts)
+
+    if full in seen:
+        suffix_num = 1
         while True:
-            candidate = f"{file_path.stem}_{suffix}{file_path.suffix}"
+            new_name = f"{stem}_{suffix_num}{suffix}"
+            new_parts = []
+            if prefix:
+                new_parts.append(prefix)
+            if by_episode:
+                ep_dir = f"E{episode:02d}" if episode is not None else "other"
+                new_parts.append(ep_dir)
+            new_parts.append(new_name)
+            candidate = "/".join(new_parts)
             if candidate not in seen:
-                arc = candidate
+                full = candidate
                 break
-            suffix += 1
-    seen.add(arc)
-    return arc
+            suffix_num += 1
+    seen.add(full)
+    return full
 
 
 @click.group("pack")
@@ -120,6 +143,7 @@ def pack_grp() -> None:
 @click.option("--output", "-o", type=click.Path(), default=None, help="输出目录")
 @click.option("--group-by", type=click.Choice(["language", "version", "language_version", "all"]), default="language", show_default=True, help="分组方式")
 @click.option("--source", type=click.Choice(["original", "processed", "both"]), default="original", show_default=True, help="打原始/处理后/两者")
+@click.option("--by-episode", is_flag=True, default=False, help="按集数分子目录")
 @click.option("--processed-dir", "processed_dirs", multiple=True, help="处理后文件目录（可多次指定）")
 @click.option("--manifest", "manifest_path", type=click.Path(), default=None, help="交付清单文件路径")
 @click.option("--report", "report_path", type=click.Path(), default=None, help="汇总报告文件路径")
@@ -129,7 +153,7 @@ def pack_grp() -> None:
 @click.option("--ep-end", type=int, default=None, help="结束集数")
 @click.option("--lang", "language", default=None, help="按语言筛选")
 @click.option("--fmt", type=click.Choice(["srt", "ass", "vtt"]), default=None, help="按格式筛选")
-def pack_zip(directory: str, output: str | None, group_by: str, source: str, processed_dirs: tuple[str, ...], manifest_path: str | None, report_path: str | None, overwrite: bool, season: int | None, ep_start: int | None, ep_end: int | None, language: str | None, fmt: str | None) -> None:
+def pack_zip(directory: str, output: str | None, group_by: str, source: str, by_episode: bool, processed_dirs: tuple[str, ...], manifest_path: str | None, report_path: str | None, overwrite: bool, season: int | None, ep_start: int | None, ep_end: int | None, language: str | None, fmt: str | None) -> None:
     """按语言和版本输出压缩包。"""
     root = Path(directory)
     out_dir = Path(output) if output else root / "delivery"
@@ -146,7 +170,7 @@ def pack_zip(directory: str, output: str | None, group_by: str, source: str, pro
     results = pack_files(
         files, out_dir, root_dir=root, group_by=group_by, overwrite=overwrite,
         source=source, processed_dirs=p_dirs or None,
-        manifest_path=m_path, report_path=r_path,
+        manifest_path=m_path, report_path=r_path, by_episode=by_episode,
     )
     archived = sum(1 for r in results if not r.get("skipped"))
     skipped = sum(1 for r in results if r.get("skipped"))

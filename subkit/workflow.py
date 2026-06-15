@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import time
+import traceback
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -21,26 +22,53 @@ from .glossary import apply_glossary, load_glossary
 from .models import SubtitleEntry, SubtitleFile
 from .naming import make_filename as _make_filename
 from .pack import pack_files
+from .preflight import run_preflight
 from .scan import compute_stats, filter_range, scan_directory
 
 
-def run_batch(cfg: BatchConfig, config_dir: Optional[Path] = None) -> Dict[str, Any]:
+def run_batch(cfg: BatchConfig, config_dir: Optional[Path] = None, fail_fast: bool = True) -> Dict[str, Any]:
+    """跑单个任务。fail_fast=False 时捕获异常并写入报告，不向外抛出。"""
     start_time = time.time()
     cfg_dir = config_dir or Path.cwd()
 
-    source_dir = (cfg_dir / cfg.source_dir).resolve() if not Path(cfg.source_dir).is_absolute() else Path(cfg.source_dir).resolve()
-    output_root = (cfg_dir / cfg.output_dir).resolve() if not Path(cfg.output_dir).is_absolute() else Path(cfg.output_dir).resolve()
-    output_root.mkdir(parents=True, exist_ok=True)
-
     report: Dict[str, Any] = {
         "job_name": cfg.name,
+        "status": "running",
         "started_at": datetime.now().isoformat(timespec="seconds"),
-        "source_dir": str(source_dir),
-        "output_dir": str(output_root),
+        "finished_at": None,
+        "duration_seconds": 0,
+        "error": None,
+        "failed_step": None,
         "config": config_to_dict(cfg),
         "steps": {},
         "summary": {},
     }
+
+    try:
+        _run_batch_inner(cfg, cfg_dir, report)
+        report["status"] = "success"
+    except Exception as e:
+        report["status"] = "failed"
+        report["error"] = str(e)
+        report["traceback"] = traceback.format_exc()
+        if fail_fast:
+            raise
+        click.echo(f"  [失败] 任务「{cfg.name}」执行失败: {e}")
+    finally:
+        report["finished_at"] = datetime.now().isoformat(timespec="seconds")
+        report["duration_seconds"] = round(time.time() - start_time, 2)
+        _save_report(cfg, cfg_dir, report)
+
+    return report
+
+
+def _run_batch_inner(cfg: BatchConfig, cfg_dir: Path, report: Dict[str, Any]) -> None:
+    source_dir = (cfg_dir / cfg.source_dir).resolve() if not Path(cfg.source_dir).is_absolute() else Path(cfg.source_dir).resolve()
+    output_root = (cfg_dir / cfg.output_dir).resolve() if not Path(cfg.output_dir).is_absolute() else Path(cfg.output_dir).resolve()
+    output_root.mkdir(parents=True, exist_ok=True)
+
+    report["source_dir"] = str(source_dir)
+    report["output_dir"] = str(output_root)
 
     if not source_dir.is_dir():
         raise click.ClickException(f"source_dir 不存在或不是目录: {source_dir}")
@@ -59,6 +87,24 @@ def run_batch(cfg: BatchConfig, config_dir: Optional[Path] = None) -> Dict[str, 
     total_steps = len(cfg.steps)
 
     processed_dirs: Dict[str, Path] = {}
+
+    # ---- preflight step ----
+    if "preflight" in cfg.steps:
+        step_counter += 1
+        click.echo(f"\n[{step_counter}/{total_steps}] 运行预检")
+        pf = run_preflight(cfg, config_dir=cfg_dir)
+        report["steps"]["preflight"] = pf
+        for issue in pf["issues"]:
+            sev = issue["severity"]
+            if sev == "error":
+                click.echo(f"  x [错误] {issue['message']}")
+            elif sev == "warning":
+                click.echo(f"  ! [警告] {issue['message']}")
+            else:
+                click.echo(f"  . [信息] {issue['message']}")
+        if not pf["passed"]:
+            raise click.ClickException(f"预检未通过（{pf['error_count']} 个错误，{pf['warning_count']} 个警告）")
+        click.echo(f"  OK 预检通过（{pf['error_count']} 个错误，{pf['warning_count']} 个警告）")
 
     # ---- scan step ----
     if "scan" in cfg.steps:
@@ -80,6 +126,7 @@ def run_batch(cfg: BatchConfig, config_dir: Optional[Path] = None) -> Dict[str, 
             })
             click.echo(f"  - {rel_path} | lang={sf.language or '-'} S{sf.season or 0:02d}E{sf.episode or 0:02d} | chars={st['chars']}")
         report["steps"]["scan"] = {"items": scan_items, "produced": [], "skipped": []}
+        report["failed_step"] = "scan"
 
     # ---- check step ----
     if "check" in cfg.steps:
@@ -98,6 +145,7 @@ def run_batch(cfg: BatchConfig, config_dir: Optional[Path] = None) -> Dict[str, 
                 click.echo(f"  [空行] {sf.path.name}: {len(empties)} 条")
             check_items.append({"file": sf.path.name, "issues": issues, "status": "checked"})
         report["steps"]["check"] = {"items": check_items, "produced": [], "skipped": []}
+        report["failed_step"] = "check"
 
     # ---- split step ----
     split_count = 0
@@ -145,6 +193,7 @@ def run_batch(cfg: BatchConfig, config_dir: Optional[Path] = None) -> Dict[str, 
             click.echo(f"  [拆分] {sf.path.name} → {left_name} + {right_name}")
         processed_dirs["split"] = split_dir
         report["steps"]["split"] = {"produced": split_produced, "skipped": split_skipped, "split_count": split_count}
+        report["failed_step"] = "split"
 
     # ---- untranslated step ----
     untranslated_produced: List[Dict[str, str]] = []
@@ -173,6 +222,7 @@ def run_batch(cfg: BatchConfig, config_dir: Optional[Path] = None) -> Dict[str, 
                 untranslated_produced.append({"file": target_name, "source": sf.path.name, "entries": len(un)})
             click.echo(f"  [缺译] {sf.path.name}: {len(un)} 条")
         report["steps"]["untranslated"] = {"produced": untranslated_produced, "skipped": untranslated_skipped, "total_entries": untranslated_count}
+        report["failed_step"] = "untranslated"
 
     # ---- glossary step ----
     glossary_produced: List[Dict[str, str]] = []
@@ -203,6 +253,7 @@ def run_batch(cfg: BatchConfig, config_dir: Optional[Path] = None) -> Dict[str, 
             glossary_skipped.append({"file": str(glossary_path), "reason": "术语表文件未找到"})
             click.echo(f"\n[{step_counter}/{total_steps}] 术语表未找到: {glossary_path}，跳过")
             report["steps"]["glossary"] = {"pairs": 0, "produced": [], "skipped": glossary_skipped}
+        report["failed_step"] = "glossary"
 
     # ---- manifest step ----
     manifest_path: Path | None = None
@@ -215,6 +266,7 @@ def run_batch(cfg: BatchConfig, config_dir: Optional[Path] = None) -> Dict[str, 
         manifest_produced.append(str(manifest_path))
         click.echo(f"  清单位置: {manifest_path}")
         report["steps"]["manifest"] = {"produced": manifest_produced, "skipped": []}
+        report["failed_step"] = "manifest"
 
     # ---- pack step ----
     pack_results: List[Dict[str, Any]] = []
@@ -230,28 +282,33 @@ def run_batch(cfg: BatchConfig, config_dir: Optional[Path] = None) -> Dict[str, 
             processed_dirs=processed_dirs or None,
             manifest_path=manifest_path,
             report_path=report_path_tmp if report_path_tmp.is_file() else None,
+            by_episode=cfg.pack.by_episode,
         )
         for pr in pack_results:
             if pr.get("skipped"):
                 click.echo(f"  [跳过] {pr['archive']}: {pr.get('reason', '')}")
         report["steps"]["pack"] = {
             "source_mode": cfg.pack.source,
+            "by_episode": cfg.pack.by_episode,
             "archives": [
                 {
                     "path": pr["archive"],
                     "skipped": pr.get("skipped", False),
                     "skip_reason": pr.get("reason", ""),
+                    "file_count": len(pr.get("contents", [])),
                     "contents": pr.get("contents", []),
                 }
                 for pr in pack_results
             ],
         }
+        report["failed_step"] = "pack"
 
     # ---- summary ----
     total_chars = sum(sf.total_chars for sf in files)
     total_duration_s = round(sum(sf.total_duration_ms for sf in files) / 1000, 2)
     languages = sorted({sf.language or "unknown" for sf in files})
     episodes = sorted({f.episode for f in files if f.episode is not None})
+    archive_count = sum(1 for pr in pack_results if not pr.get("skipped"))
     report["summary"] = {
         "total_files": len(files),
         "total_characters": total_chars,
@@ -262,12 +319,119 @@ def run_batch(cfg: BatchConfig, config_dir: Optional[Path] = None) -> Dict[str, 
         "untranslated_entries": untranslated_count,
         "glossary_applied": glossary_used,
         "pack_source": cfg.pack.source,
+        "archive_count": archive_count,
     }
-    report["finished_at"] = datetime.now().isoformat(timespec="seconds")
-    report["duration_seconds"] = round(time.time() - start_time, 2)
+    report["failed_step"] = None
 
+
+def _save_report(cfg: BatchConfig, cfg_dir: Path, report: Dict[str, Any]) -> None:
+    output_root = (cfg_dir / cfg.output_dir).resolve() if not Path(cfg.output_dir).is_absolute() else Path(cfg.output_dir).resolve()
+    output_root.mkdir(parents=True, exist_ok=True)
     report_path = output_root / cfg.report_name
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    click.echo(f"\n[完成] 任务「{cfg.name}」已执行，总耗时 {report['duration_seconds']}s")
-    click.echo(f"       汇总报告: {report_path}")
-    return report
+    report["report_path"] = str(report_path)
+    if report["status"] == "success":
+        click.echo(f"\n[完成] 任务「{cfg.name}」已执行，总耗时 {report['duration_seconds']}s")
+    else:
+        click.echo(f"\n[失败] 任务「{cfg.name}」执行失败，总耗时 {report['duration_seconds']}s")
+    click.echo(f"       报告: {report_path}")
+
+
+def run_jobs(jobs: Dict[str, BatchConfig], config_dir: Optional[Path] = None, fail_fast: bool = False) -> Dict[str, Any]:
+    """串行跑多个任务，返回总览报告。包含每个 job 的结果和汇总表。"""
+    cfg_dir = config_dir or Path.cwd()
+    overall_start = time.time()
+    job_results: Dict[str, Dict[str, Any]] = {}
+
+    click.echo(f"* 发现 {len(jobs)} 个任务，依次执行：")
+    for idx, name in enumerate(sorted(jobs.keys()), 1):
+        cfg = jobs[name]
+        click.echo(f"\n{'='*60}")
+        click.echo(f"[{idx}/{len(jobs)}] 任务: {cfg.name}")
+        click.echo(f"{'='*60}")
+        result = run_batch(cfg, config_dir=cfg_dir, fail_fast=fail_fast)
+        job_results[name] = result
+
+    # 总览
+    success = [n for n, r in job_results.items() if r["status"] == "success"]
+    failed = [n for n, r in job_results.items() if r["status"] == "failed"]
+    overall = {
+        "started_at": job_results[next(iter(sorted(job_results.keys())))]["started_at"] if job_results else None,
+        "finished_at": datetime.now().isoformat(timespec="seconds"),
+        "duration_seconds": round(time.time() - overall_start, 2),
+        "total_jobs": len(job_results),
+        "success_count": len(success),
+        "failed_count": len(failed),
+        "failed_jobs": failed,
+        "success_jobs": success,
+    }
+
+    overview_report = {
+        "type": "batch_overview",
+        "overall": overall,
+        "jobs": {
+            name: _summarize_job(name, job_results[name])
+            for name in sorted(job_results.keys())
+        },
+    }
+
+    # 打印总览表
+    _print_overview_table(overview_report)
+
+    return overview_report
+
+
+def _summarize_job(name: str, result: Dict[str, Any]) -> Dict[str, Any]:
+    """从单个 job 报告里提取总览需要的字段。"""
+    summary = result.get("summary", {})
+    return {
+        "status": result.get("status", "unknown"),
+        "error": result.get("error"),
+        "failed_step": result.get("failed_step"),
+        "source_dir": result.get("source_dir", ""),
+        "output_dir": result.get("output_dir", ""),
+        "language": summary.get("languages", []),
+        "season": summary.get("season"),
+        "episodes": summary.get("episodes", []),
+        "total_files": summary.get("total_files", 0),
+        "total_characters": summary.get("total_characters", 0),
+        "archive_count": summary.get("archive_count", 0),
+        "duration_seconds": result.get("duration_seconds", 0),
+        "report_path": result.get("report_path", ""),
+    }
+
+
+def _print_overview_table(overview: Dict[str, Any]) -> None:
+    click.echo(f"\n{'='*80}")
+    click.echo("  批处理总览")
+    click.echo(f"{'='*80}")
+    o = overview["overall"]
+    click.echo(f"  任务总数: {o['total_jobs']}   成功: {o['success_count']}   失败: {o['failed_count']}")
+    click.echo(f"  总耗时: {o['duration_seconds']}s")
+    if o["failed_jobs"]:
+        click.echo(f"  失败任务: {', '.join(o['failed_jobs'])}")
+    click.echo()
+
+    click.echo(f"{'任务名':<20} {'状态':<10} {'输入文件':>6} {'字符数':>10} {'压缩包':>5} {'语言':<15} {'集数范围':<15} {'耗时(s)':>8}")
+    click.echo("-" * 102)
+    for name, info in overview["jobs"].items():
+        status = info["status"]
+        status_str = "[OK] 成功" if status == "success" else ("[FAIL] 失败" if status == "failed" else status)
+        files = info["total_files"]
+        chars = info["total_characters"]
+        archives = info["archive_count"]
+        langs = ", ".join(info["language"]) if info["language"] else "-"
+        eps = info["episodes"]
+        if eps:
+            ep_range = f"E{min(eps):02d}-E{max(eps):02d}"
+        else:
+            ep_range = "-"
+        dur = info["duration_seconds"]
+        click.echo(f"{name:<20} {status_str:<10} {files:>6} {chars:>10} {archives:>5} {langs:<15} {ep_range:<15} {dur:>8}")
+
+    click.echo(f"\n{'='*80}")
+    if o["failed_count"] == 0:
+        click.echo("  [OK] 全部任务完成")
+    else:
+        click.echo(f"  [!] 有 {o['failed_count']} 个任务失败，可使用 --retry-from 补跑失败任务")
+    click.echo(f"{'='*80}")

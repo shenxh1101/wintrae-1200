@@ -46,6 +46,7 @@ class PackConfig:
     enabled: bool = True
     group_by: str = "language"
     source: str = "original"
+    by_episode: bool = False
 
 
 def _parse_job_raw(raw: Dict[str, Any]) -> BatchConfig:
@@ -81,6 +82,7 @@ def _parse_job_raw(raw: Dict[str, Any]) -> BatchConfig:
         enabled=bool(p_raw.get("enabled", True)),
         group_by=p_raw.get("group_by", "language"),
         source=p_raw.get("source", "original"),
+        by_episode=bool(p_raw.get("by_episode", False)),
     )
     return cfg
 
@@ -148,6 +150,7 @@ def save_template(path: Path) -> None:
                     "enabled": True,
                     "group_by": "language",
                     "source": "original",
+                    "by_episode": False,
                 },
             },
             {
@@ -175,6 +178,7 @@ def save_template(path: Path) -> None:
                     "enabled": True,
                     "group_by": "language",
                     "source": "original",
+                    "by_episode": False,
                 },
             },
         ]
@@ -204,5 +208,6 @@ def config_to_dict(cfg: BatchConfig) -> Dict[str, Any]:
             "enabled": cfg.pack.enabled,
             "group_by": cfg.pack.group_by,
             "source": cfg.pack.source,
+            "by_episode": cfg.pack.by_episode,
         },
     }
