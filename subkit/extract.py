@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import click
 
@@ -12,21 +13,138 @@ from .naming import make_filename
 from .parser import parse_file, write_srt, write_vtt, write_ass
 from .scan import filter_range, scan_directory
 
-BILINGUAL_SEP = re.compile(r"\n|\r\n|\\N")
+
+def _char_script(ch: str) -> str:
+    try:
+        name = unicodedata.name(ch, "")
+    except ValueError:
+        return "other"
+    if any(name.startswith(p) for p in ("CJK ", "HIRAGANA", "KATAKANA", "HANGUL", "HALFWIDTH AND FULLWIDTH")):
+        return "cjk"
+    if name.startswith("ARABIC"):
+        return "arabic"
+    if name.startswith("DEVANAGARI"):
+        return "devanagari"
+    if name.startswith("THAI"):
+        return "thai"
+    if name.startswith("CYRILLIC"):
+        return "cyrillic"
+    if name.startswith("GREEK"):
+        return "greek"
+    return "latin"
 
 
-def detect_bilingual(entries: List[SubtitleEntry], separator: str = "\n", threshold: float = 0.5) -> bool:
+def _dominant_script(text: str) -> str:
+    counts: Dict[str, int] = {}
+    for ch in text:
+        if ch.isspace() or ch in ".,;:!?-—…·、。！？，；：""''（）【】《》〈〉「」『』":
+            continue
+        if unicodedata.category(ch).startswith("P") or unicodedata.category(ch) == "Sk":
+            continue
+        s = _char_script(ch)
+        counts[s] = counts.get(s, 0) + 1
+    if not counts:
+        return "unknown"
+    return max(counts, key=counts.get)
+
+
+def _strip_ass_tags(text: str) -> str:
+    return re.sub(r"\{[^}]*\}", "", text)
+
+
+def detect_bilingual(entries: List[SubtitleEntry], threshold: float = 0.4) -> bool:
     if not entries:
         return False
+    non_empty = [e for e in entries if not e.is_empty()]
+    if not non_empty:
+        return False
     bilingual_count = 0
-    for e in entries:
-        if e.is_empty():
+    for e in non_empty:
+        lines = [ln.strip() for ln in _strip_ass_tags(e.text).split("\n") if ln.strip()]
+        if len(lines) < 2:
             continue
-        parts = e.text.split(separator, 1)
-        if len(parts) == 2 and parts[0].strip() and parts[1].strip():
+        scripts = {_dominant_script(ln) for ln in lines}
+        scripts.discard("unknown")
+        if len(scripts) >= 2:
             bilingual_count += 1
-    ratio = bilingual_count / max(1, len([e for e in entries if not e.is_empty()]))
+    ratio = bilingual_count / len(non_empty)
     return ratio >= threshold
+
+
+def _classify_lines(lines: List[str]) -> List[Tuple[str, str]]:
+    classified: List[Tuple[str, str]] = []
+    for ln in lines:
+        s = _dominant_script(_strip_ass_tags(ln))
+        classified.append((ln, s))
+    return classified
+
+
+def split_bilingual_smart(
+    entries: List[SubtitleEntry],
+    left_lang: str = "en",
+    right_lang: str = "zh-CN",
+) -> Tuple[List[SubtitleEntry], List[SubtitleEntry]]:
+    left_entries: List[SubtitleEntry] = []
+    right_entries: List[SubtitleEntry] = []
+
+    left_script = _lang_to_script(left_lang)
+    right_script = _lang_to_script(right_lang)
+
+    for i, e in enumerate(entries, 1):
+        lines = [ln for ln in e.text.split("\n")]
+        classified = _classify_lines([ln for ln in lines if ln.strip()])
+
+        left_lines: List[str] = []
+        right_lines: List[str] = []
+
+        if len(classified) >= 2:
+            scripts_seen = {s for _, s in classified}
+            if len(scripts_seen) >= 2:
+                for ln, s in classified:
+                    if s == left_script:
+                        left_lines.append(ln)
+                    elif s == right_script:
+                        right_lines.append(ln)
+                    else:
+                        if left_script in ("latin",) and s in ("latin", "unknown"):
+                            left_lines.append(ln)
+                        elif right_script in ("cjk",) and s in ("cjk", "unknown"):
+                            right_lines.append(ln)
+                        else:
+                            left_lines.append(ln)
+            else:
+                left_lines = [ln for ln, _ in classified]
+        elif len(classified) == 1:
+            ln, s = classified[0]
+            if s == right_script:
+                right_lines.append(ln)
+            else:
+                left_lines.append(ln)
+        else:
+            left_lines = lines
+
+        if not right_lines:
+            left_lines = [ln for ln, _ in classified] if classified else lines
+
+        left_text = "\n".join(left_lines).strip()
+        right_text = "\n".join(right_lines).strip()
+
+        left_entries.append(SubtitleEntry(index=i, start_ms=e.start_ms, end_ms=e.end_ms, text=left_text))
+        right_entries.append(SubtitleEntry(index=i, start_ms=e.start_ms, end_ms=e.end_ms, text=right_text))
+
+    return left_entries, right_entries
+
+
+_SCRIPT_MAP = {
+    "en": "latin", "fr": "latin", "de": "latin", "es": "latin", "it": "latin",
+    "pt": "latin", "ar": "arabic", "ru": "cyrillic", "el": "greek",
+    "zh-CN": "cjk", "zh-TW": "cjk", "zh-HK": "cjk", "zh": "cjk",
+    "ja": "cjk", "ko": "cjk", "th": "thai", "hi": "devanagari",
+}
+
+
+def _lang_to_script(lang: str) -> str:
+    return _SCRIPT_MAP.get(lang, "latin")
 
 
 def split_bilingual(entries: List[SubtitleEntry], separator: str = "\n") -> Tuple[List[SubtitleEntry], List[SubtitleEntry]]:
@@ -59,15 +177,22 @@ def find_untranslated(entries: List[SubtitleEntry], source_lang: str = "en") -> 
 
 def _is_source_script(text: str, lang: str) -> bool:
     if lang in ("en", "eng"):
-        return bool(re.match(r"^[\x00-\x7F\s]+$", text))
+        return _dominant_script(text) == "latin"
     return False
 
 
-def generate_manifest(files: List[SubtitleFile], output_path: Path) -> Path:
+def generate_manifest(files: List[SubtitleFile], output_path: Path, base_dir: Optional[Path] = None) -> Path:
     manifest: list[dict] = []
     for sf in files:
+        if base_dir:
+            try:
+                rel = str(sf.path.resolve().relative_to(base_dir.resolve())).replace("\\", "/")
+            except ValueError:
+                rel = sf.path.name
+        else:
+            rel = sf.path.name
         manifest.append({
-            "path": str(sf.path),
+            "path": rel,
             "format": sf.fmt,
             "show": sf.show,
             "season": sf.season,
@@ -105,12 +230,13 @@ def extract_grp() -> None:
 @click.option("--output", "-o", type=click.Path(), default=None, help="输出目录")
 @click.option("--left-lang", default="en", help="上方语言代码")
 @click.option("--right-lang", default="zh-CN", help="下方语言代码")
-@click.option("--separator", default="\n", help="双语分隔符")
+@click.option("--smart/--no-smart", "smart", default=True, show_default=True, help="智能脚本检测模式")
+@click.option("--separator", default="\n", help="非智能模式的分隔符")
 @click.option("--overwrite", is_flag=True, default=False)
 @click.option("--season", type=int, default=None)
 @click.option("--ep-start", type=int, default=None)
 @click.option("--ep-end", type=int, default=None)
-def extract_split(directory: str, output: str | None, left_lang: str, right_lang: str, separator: str, overwrite: bool, season: int | None, ep_start: int | None, ep_end: int | None) -> None:
+def extract_split(directory: str, output: str | None, left_lang: str, right_lang: str, smart: bool, separator: str, overwrite: bool, season: int | None, ep_start: int | None, ep_end: int | None) -> None:
     """将双语字幕拆成单语版本。单语文件自动跳过。"""
     root = Path(directory)
     out_dir = Path(output) if output else root / "split"
@@ -121,10 +247,13 @@ def extract_split(directory: str, output: str | None, left_lang: str, right_lang
         return
     total_splits = 0
     for sf in files:
-        if not detect_bilingual(sf.entries, separator=separator):
+        if not detect_bilingual(sf.entries):
             click.echo(f"[跳过-单语] {sf.path.name}")
             continue
-        left, right = split_bilingual(sf.entries, separator=separator)
+        if smart:
+            left, right = split_bilingual_smart(sf.entries, left_lang=left_lang, right_lang=right_lang)
+        else:
+            left, right = split_bilingual(sf.entries, separator=separator)
         right_nonempty = [e for e in right if not e.is_empty()]
         left_name = make_filename(show=sf.show, season=sf.season, episode=sf.episode, language=left_lang, version=sf.version, fmt=sf.fmt)
         right_name = make_filename(show=sf.show, season=sf.season, episode=sf.episode, language=right_lang, version=sf.version, fmt=sf.fmt)
@@ -197,5 +326,5 @@ def extract_manifest(directory: str, output: str | None, season: int | None, ep_
     if not files:
         click.echo("未找到字幕文件。")
         return
-    generate_manifest(files, out_path)
+    generate_manifest(files, out_path, base_dir=root)
     click.echo(f"[清单] 已生成 {out_path}，共 {len(files)} 个文件。")
