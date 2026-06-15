@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "subkit"
+version = "0.1.0"
+description = "Batch subtitle organizer for video translation teams"
+requires-python = ">=3.9"
+dependencies = [
+    "click>=8.1",
+]
+
+[project.scripts]
+subkit = "subkit.cli:root"
+
+[tool.setuptools.packages.find]
+include = ["subkit*"]
