@@ -6,7 +6,7 @@ from typing import List, Optional, Tuple
 import click
 
 from .models import SubtitleFile
-from .parser import detect_format, parse_file
+from .parser import detect_format, normalize_lang, parse_file
 
 SUBTITLE_EXTS = {".srt", ".ass", ".ssa", ".vtt"}
 
@@ -47,7 +47,8 @@ def filter_range(
     if ep_end is not None:
         result = [f for f in result if f.episode is not None and f.episode <= ep_end]
     if language is not None:
-        result = [f for f in result if f.language and f.language.lower() == language.lower()]
+        target = normalize_lang(language)
+        result = [f for f in result if normalize_lang(f.language) == target]
     return result
 
 

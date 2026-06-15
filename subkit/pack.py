@@ -13,6 +13,7 @@ from .scan import filter_range, scan_directory
 def pack_files(
     files: List[SubtitleFile],
     output_dir: Path,
+    root_dir: Optional[Path] = None,
     group_by: str = "language",
     overwrite: bool = False,
 ) -> List[Path]:
@@ -37,12 +38,23 @@ def pack_files(
             click.echo(f"[跳过] {archive_path} 已存在（使用 --overwrite 覆盖）")
             archives.append(archive_path)
             continue
+        base_dir = root_dir.resolve() if root_dir else Path.cwd().resolve()
         seen: set[str] = set()
         with zipfile.ZipFile(str(archive_path), "w", zipfile.ZIP_DEFLATED) as zf:
             for sf in group:
-                arc_name = sf.path.name
+                try:
+                    rel = sf.path.resolve().relative_to(base_dir)
+                    arc_name = rel.as_posix()
+                except ValueError:
+                    arc_name = sf.path.name
                 if arc_name in seen:
-                    arc_name = str(sf.path).replace("\\", "/")
+                    suffix = 1
+                    while True:
+                        candidate = f"{sf.path.stem}_{suffix}{sf.path.suffix}"
+                        if candidate not in seen:
+                            arc_name = candidate
+                            break
+                        suffix += 1
                 seen.add(arc_name)
                 zf.write(str(sf.path), arc_name)
         click.echo(f"[打包] {archive_name} ({len(group)} 个文件)")
@@ -74,5 +86,5 @@ def pack_zip(directory: str, output: str | None, group_by: str, overwrite: bool,
     if not files:
         click.echo("未找到字幕文件。")
         return
-    archives = pack_files(files, out_dir, group_by=group_by, overwrite=overwrite)
+    archives = pack_files(files, out_dir, root_dir=root, group_by=group_by, overwrite=overwrite)
     click.echo(f"\n共生成 {len(archives)} 个压缩包到 {out_dir}")

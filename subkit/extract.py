@@ -15,6 +15,20 @@ from .scan import filter_range, scan_directory
 BILINGUAL_SEP = re.compile(r"\n|\r\n|\\N")
 
 
+def detect_bilingual(entries: List[SubtitleEntry], separator: str = "\n", threshold: float = 0.5) -> bool:
+    if not entries:
+        return False
+    bilingual_count = 0
+    for e in entries:
+        if e.is_empty():
+            continue
+        parts = e.text.split(separator, 1)
+        if len(parts) == 2 and parts[0].strip() and parts[1].strip():
+            bilingual_count += 1
+    ratio = bilingual_count / max(1, len([e for e in entries if not e.is_empty()]))
+    return ratio >= threshold
+
+
 def split_bilingual(entries: List[SubtitleEntry], separator: str = "\n") -> Tuple[List[SubtitleEntry], List[SubtitleEntry]]:
     left_entries: List[SubtitleEntry] = []
     right_entries: List[SubtitleEntry] = []
@@ -97,7 +111,7 @@ def extract_grp() -> None:
 @click.option("--ep-start", type=int, default=None)
 @click.option("--ep-end", type=int, default=None)
 def extract_split(directory: str, output: str | None, left_lang: str, right_lang: str, separator: str, overwrite: bool, season: int | None, ep_start: int | None, ep_end: int | None) -> None:
-    """将双语字幕拆成单语版本。"""
+    """将双语字幕拆成单语版本。单语文件自动跳过。"""
     root = Path(directory)
     out_dir = Path(output) if output else root / "split"
     files = scan_directory(root, recursive=True)
@@ -105,8 +119,13 @@ def extract_split(directory: str, output: str | None, left_lang: str, right_lang
     if not files:
         click.echo("未找到字幕文件。")
         return
+    total_splits = 0
     for sf in files:
+        if not detect_bilingual(sf.entries, separator=separator):
+            click.echo(f"[跳过-单语] {sf.path.name}")
+            continue
         left, right = split_bilingual(sf.entries, separator=separator)
+        right_nonempty = [e for e in right if not e.is_empty()]
         left_name = make_filename(show=sf.show, season=sf.season, episode=sf.episode, language=left_lang, version=sf.version, fmt=sf.fmt)
         right_name = make_filename(show=sf.show, season=sf.season, episode=sf.episode, language=right_lang, version=sf.version, fmt=sf.fmt)
         left_path = out_dir / left_name
@@ -118,9 +137,13 @@ def extract_split(directory: str, output: str | None, left_lang: str, right_lang
             click.echo(f"[拆分-上] {sf.path.name} → {left_path}")
         if right_path.exists() and not overwrite:
             click.echo(f"[跳过] {right_path} 已存在")
-        else:
-            _write_by_fmt(right, right_path, sf.fmt)
+        elif right_nonempty:
+            for i, e in enumerate(right_nonempty, 1):
+                e.index = i
+            _write_by_fmt(right_nonempty, right_path, sf.fmt)
             click.echo(f"[拆分-下] {sf.path.name} → {right_path}")
+        total_splits += 1
+    click.echo(f"\n共拆分 {total_splits} 份双语文件。")
 
 
 @extract_grp.command("untranslated")

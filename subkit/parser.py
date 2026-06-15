@@ -167,7 +167,12 @@ _EP_RE = re.compile(
     r"(?:[\s._-]*P(?:art)?(?P<part>\d{1,2}))?",
     re.IGNORECASE,
 )
-_LANG_RE = re.compile(r"[._-](?P<lang>zh|en|ja|ko|chs|cht|chi|eng|jpn|kor|zh-CN|zh-TW|zh-Hans|zh-Hant)\b", re.IGNORECASE)
+_LANG_RE = re.compile(
+    r"[._-](?P<lang>zh-CN|zh-TW|zh-Hans|zh-Hant|"
+    r"zh-HK|zh-SG|zh-MO|"
+    r"chs|cht|chi|zh|en|eng|ja|jpn|ko|kor|fr|fra|de|deu|es|spa|ru|rus|it|ita|pt|por|ar|ara)\b",
+    re.IGNORECASE,
+)
 _VER_RE = re.compile(r"[._-]v(?P<ver>\d+)", re.IGNORECASE)
 
 
@@ -183,30 +188,31 @@ def _guess_meta(sf: SubtitleFile) -> None:
             sf.part = int(ep_m.group("part"))
     lang_m = _LANG_RE.search(stem)
     if lang_m:
-        sf.language = _normalize_lang(lang_m.group("lang"))
+        sf.language = normalize_lang(lang_m.group("lang"))
     ver_m = _VER_RE.search(stem)
     if ver_m:
         sf.version = ver_m.group("ver")
 
 
 _LANG_NORM = {
-    "chs": "zh-CN", "cht": "zh-TW", "chi": "zh-CN", "eng": "en",
-    "jpn": "ja", "kor": "ko", "zh-hans": "zh-CN", "zh-hant": "zh-TW",
+    "chs": "zh-CN", "cht": "zh-TW", "chi": "zh-CN",
+    "zh-hans": "zh-CN", "zh-hant": "zh-TW",
+    "zh-hk": "zh-HK", "zh-sg": "zh-SG", "zh-mo": "zh-MO",
+    "zh-cn": "zh-CN", "zh-tw": "zh-TW",
+    "eng": "en", "jpn": "ja", "kor": "ko",
+    "fra": "fr", "fre": "fr", "deu": "de", "ger": "de",
+    "spa": "es", "rus": "ru", "ita": "it", "por": "pt", "ara": "ar",
 }
 
 
-def _normalize_lang(code: str) -> str:
-    low = code.lower()
+def normalize_lang(code: str) -> str:
+    if not code:
+        return ""
+    low = code.strip().lower()
     if low in _LANG_NORM:
         return _LANG_NORM[low]
-    if low == "zh":
-        return "zh"
-    if low == "en":
-        return "en"
-    if low == "ja":
-        return "ja"
-    if low == "ko":
-        return "ko"
+    if len(code) == 2:
+        return code.lower()
     return code
 
 
