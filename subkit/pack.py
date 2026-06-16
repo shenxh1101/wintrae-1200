@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import zipfile
+from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -84,6 +85,19 @@ def pack_files(
                 zf.write(str(report_path), "batch_report.json")
                 file_list.append("batch_report.json")
 
+            # 生成可读说明页
+            readme = _build_readme(
+                key=key,
+                source=source,
+                by_episode=by_episode,
+                group=group,
+                processed_dirs=processed_dirs or {},
+                file_list=file_list,
+                root_dir=base_dir,
+            )
+            zf.writestr("README.txt", readme)
+            file_list.append("README.txt")
+
         results.append({"archive": str(archive_path), "skipped": False, "contents": file_list})
         click.echo(f"[打包] {archive_name} ({len(file_list)} 个文件)")
 
@@ -131,6 +145,94 @@ def _finalize_arc(arc_body: str, stem: str, suffix: str, seen: set[str], prefix:
             suffix_num += 1
     seen.add(full)
     return full
+
+
+def _build_readme(
+    key: str,
+    source: str,
+    by_episode: bool,
+    group: List[SubtitleFile],
+    processed_dirs: Dict[str, Path],
+    file_list: List[str],
+    root_dir: Path,
+) -> str:
+    """生成交付包内的可读说明页。"""
+    lines: List[str] = []
+    lines.append("=" * 70)
+    lines.append("  字幕交付包说明")
+    lines.append("=" * 70)
+    lines.append(f"打包时间 : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    lines.append(f"分组标识 : {key}")
+    lines.append(f"打包模式 : {source} (原始/处理后/两者)")
+    lines.append(f"按集分层 : {'是' if by_episode else '否'}")
+    lines.append(f"总文件数 : {len(file_list)}")
+    lines.append("")
+
+    # 目录说明
+    lines.append("-" * 70)
+    lines.append("  目录说明")
+    lines.append("-" * 70)
+    lines.append("original/            → 原始字幕（未处理的源文件）")
+    lines.append("processed/split/     → 拆分后的单语字幕（由拆分步骤生成）")
+    lines.append("processed/glossaried/→ 经过术语表替换后的字幕（由术语替换步骤生成）")
+    lines.append("manifest.json        → 交付清单（JSON 格式，含所有文件元数据）")
+    lines.append("batch_report.json    → 交付回执（JSON 格式，含每步产出/跳过原因）")
+    lines.append("README.txt           → 本说明文件")
+    lines.append("")
+
+    # 原始稿清单
+    if source in ("original", "both"):
+        lines.append("-" * 70)
+        lines.append("  原始稿清单（按集数分组）")
+        lines.append("-" * 70)
+        ep_map: Dict[str, List[str]] = {}
+        for sf in group:
+            ep = f"E{sf.episode:02d}" if sf.episode else "other"
+            ep_map.setdefault(ep, []).append(sf.path.name)
+        for ep in sorted(ep_map.keys()):
+            lines.append(f"[{ep}]")
+            for nm in ep_map[ep]:
+                lines.append(f"  - {nm}")
+        lines.append("")
+
+    # 处理稿清单
+    if source in ("processed", "both") and processed_dirs:
+        lines.append("-" * 70)
+        lines.append("  处理稿清单（按阶段 × 集数分组）")
+        lines.append("-" * 70)
+        for dir_label, dir_path in processed_dirs.items():
+            if not dir_path.is_dir():
+                continue
+            lines.append(f"[阶段: {dir_label}]")
+            ep_map2: Dict[str, List[str]] = {}
+            for p in dir_path.rglob("*"):
+                if not p.is_file() or p.suffix.lower() not in (".srt", ".ass", ".ssa", ".vtt"):
+                    continue
+                ep = parse_episode(p.stem)
+                ep_key = f"E{ep:02d}" if ep else "other"
+                ep_map2.setdefault(ep_key, []).append(p.name)
+            if not ep_map2:
+                lines.append("  (无文件)")
+                continue
+            for ep in sorted(ep_map2.keys()):
+                lines.append(f"  {ep}:")
+                for nm in ep_map2[ep]:
+                    lines.append(f"    - {nm}")
+            lines.append("")
+
+    # 成品索引
+    lines.append("-" * 70)
+    lines.append("  成品完整索引")
+    lines.append("-" * 70)
+    for f in sorted(file_list):
+        lines.append(f"  {f}")
+    lines.append("")
+
+    lines.append("=" * 70)
+    lines.append("  详细步骤/跳过原因请查阅 batch_report.json → steps")
+    lines.append("=" * 70)
+    lines.append("")
+    return "\n".join(lines)
 
 
 @click.group("pack")

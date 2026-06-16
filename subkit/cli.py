@@ -82,9 +82,10 @@ def preflight_cmd(config: str, job_name: Optional[str]) -> None:
 @click.option("--overwrite/--no-overwrite", "overwrite", default=None, help="覆盖配置中的 overwrite 设置")
 @click.option("--preflight-only", is_flag=True, default=False, help="只运行预检，不执行实际任务")
 @click.option("--fail-fast", is_flag=True, default=False, help="遇到失败立即停止（默认继续跑剩余任务）")
-@click.option("--retry-from", "retry_from", default=None, type=click.Path(exists=True, dir_okay=False), help="从总览报告中读取失败任务并重跑")
+@click.option("--retry-from", "retry_from", default=None, type=click.Path(exists=True, dir_okay=False), help="从总览报告中读取失败任务并重跑（按任务级）")
+@click.option("--resume-from", "resume_from", default=None, type=click.Path(exists=True, dir_okay=False), help="从单任务回执报告中恢复（按失败集数/文件增量补跑）")
 @click.option("--overview-out", default=None, type=click.Path(), help="总览报告输出路径（默认保存到配置同目录 batch_overview.json）")
-def run_cmd(config: str, job_name: Optional[str], overwrite: Optional[bool], preflight_only: bool, fail_fast: bool, retry_from: Optional[str], overview_out: Optional[str]) -> None:
+def run_cmd(config: str, job_name: Optional[str], overwrite: Optional[bool], preflight_only: bool, fail_fast: bool, retry_from: Optional[str], resume_from: Optional[str], overview_out: Optional[str]) -> None:
     """按配置文件串联执行 scan/check/extract/pack，产出汇总报告。"""
     config_path = Path(config).resolve()
     config_dir = config_path.parent
@@ -93,14 +94,31 @@ def run_cmd(config: str, job_name: Optional[str], overwrite: Optional[bool], pre
     if not all_jobs:
         raise click.ClickException("配置文件中未找到任何任务。")
 
-    # 选要跑的 job
-    if retry_from:
+    # 选要跑的 job + 准备恢复模式上下文
+    prev_overview: Optional[Dict[str, Any]] = None
+    resume_context: Dict[str, Dict[str, Any]] = {}  # job_name -> resume_report
+
+    if resume_from:
+        resume_path = Path(resume_from).resolve()
+        try:
+            single_report = json.loads(resume_path.read_text(encoding="utf-8-sig"))
+        except Exception as e:
+            raise click.ClickException(f"无法读取恢复报告: {resume_path} ({e})")
+        job_name_from_report = single_report.get("job_name")
+        if not job_name_from_report:
+            raise click.ClickException(f"恢复报告缺少 job_name 字段，无法定位任务: {resume_path}")
+        if job_name_from_report not in all_jobs:
+            raise click.ClickException(f"恢复报告指向的任务「{job_name_from_report}」在当前配置中不存在")
+        jobs_to_run = {job_name_from_report: all_jobs[job_name_from_report]}
+        resume_context[job_name_from_report] = single_report
+        click.echo(f"* 从单任务报告恢复，仅增量处理失败的集数/文件: {job_name_from_report}")
+    elif retry_from:
         retry_path = Path(retry_from).resolve()
         try:
-            overview = json.loads(retry_path.read_text(encoding="utf-8-sig"))
+            prev_overview = json.loads(retry_path.read_text(encoding="utf-8-sig"))
         except Exception as e:
             raise click.ClickException(f"无法读取补跑报告: {retry_path} ({e})")
-        failed_jobs = overview.get("overall", {}).get("failed_jobs", [])
+        failed_jobs = prev_overview.get("overall", {}).get("failed_jobs", [])
         if not failed_jobs:
             click.echo("报告中没有失败任务，无需补跑。")
             return
@@ -108,7 +126,7 @@ def run_cmd(config: str, job_name: Optional[str], overwrite: Optional[bool], pre
         if missing:
             raise click.ClickException(f"失败任务在当前配置中不存在: {', '.join(missing)}")
         jobs_to_run = {name: all_jobs[name] for name in failed_jobs}
-        click.echo(f"* 从报告读取到 {len(failed_jobs)} 个失败任务，准备补跑：{', '.join(failed_jobs)}")
+        click.echo(f"* 从总览报告读取到 {len(failed_jobs)} 个失败任务，准备补跑：{', '.join(failed_jobs)}")
     elif job_name:
         if job_name not in all_jobs:
             available = ", ".join(sorted(all_jobs.keys()))
@@ -124,18 +142,12 @@ def run_cmd(config: str, job_name: Optional[str], overwrite: Optional[bool], pre
         if preflight_only:
             cfg.steps = ["preflight"]
 
-    # 单任务 vs 多任务
-    if len(jobs_to_run) == 1 and not retry_from and job_name:
-        name = next(iter(jobs_to_run.keys()))
-        cfg = jobs_to_run[name]
-        click.echo(f"* 运行任务: {cfg.name}")
-        result = run_batch(cfg, config_dir=config_dir, fail_fast=True)
-        if result["status"] == "failed":
-            raise SystemExit(1)
-        return
+    # 所有情况统一走 run_jobs，保证总览文件一致生成
+    overview = run_jobs(jobs_to_run, config_dir=config_dir, fail_fast=fail_fast, resume_context=resume_context)
 
-    # 多任务模式（用 run_jobs，带总览）
-    overview = run_jobs(jobs_to_run, config_dir=config_dir, fail_fast=fail_fast)
+    # 如果是补跑模式，把新结果合并进旧总览（更新失败项，保留原成功项）
+    if prev_overview:
+        overview = _merge_overview(prev_overview, overview)
 
     # 保存总览报告
     if overview_out:
@@ -148,6 +160,44 @@ def run_cmd(config: str, job_name: Optional[str], overwrite: Optional[bool], pre
 
     if overview["overall"]["failed_count"] > 0:
         raise SystemExit(1)
+
+
+def _merge_overview(old: Dict[str, Any], new: Dict[str, Any]) -> Dict[str, Any]:
+    """把补跑后的新总览合并进旧总览：保留旧总览里原本就成功的任务，替换补跑过的任务。"""
+    merged_jobs: Dict[str, Any] = {}
+    # 先放旧的全部
+    for name, info in old.get("jobs", {}).items():
+        merged_jobs[name] = dict(info)
+        merged_jobs[name].setdefault("_merged_from", "original")
+    # 用新的覆盖补跑过的
+    for name, info in new.get("jobs", {}).items():
+        merged_jobs[name] = dict(info)
+        merged_jobs[name]["_merged_from"] = "rerun"
+
+    success = [n for n, r in merged_jobs.items() if r.get("status") == "success"]
+    failed = [n for n, r in merged_jobs.items() if r.get("status") == "failed"]
+
+    overall = {
+        "started_at": old.get("overall", {}).get("started_at"),
+        "finished_at": new.get("overall", {}).get("finished_at"),
+        "duration_seconds": round(
+            (old.get("overall", {}).get("duration_seconds", 0) or 0)
+            + (new.get("overall", {}).get("duration_seconds", 0) or 0),
+            2,
+        ),
+        "total_jobs": len(merged_jobs),
+        "success_count": len(success),
+        "failed_count": len(failed),
+        "failed_jobs": failed,
+        "success_jobs": success,
+        "merged": True,
+    }
+
+    return {
+        "type": "batch_overview",
+        "overall": overall,
+        "jobs": {name: merged_jobs[name] for name in sorted(merged_jobs.keys())},
+    }
 
 
 @root.command("list-jobs")
